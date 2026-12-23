@@ -1,152 +1,183 @@
-# DocuMind AI - Architecture & Trade-offs
+# DocuMind AI - How It Works
 
-Status: implemented. Ingestion, hybrid retrieval, citation-verified Q&A, the React UI, monitoring and the evaluation
-suite all run in the Docker stack. Section 9 lists the remaining limitations.
+This page explains how DocuMind AI is built and why, in plain words. For setup and usage, see the
+[README](README.md).
 
-## 1. System overview
+## 1. The big picture
+
+DocuMind does two jobs:
+
+1. **Read documents.** When you upload a PDF, it is processed in the background, page by page. Text, tables, charts
+   and scanned pages are turned into searchable pieces.
+2. **Answer questions.** When you ask something, DocuMind finds the right pieces, writes an answer, **checks every
+   sentence against its source**, and only then shows it to you, with citations that point to the exact spot on the
+   page.
 
 ```
- Browser (React + PDF.js, :5173)
-        |  REST + SSE
- FastAPI (:8000) ----------------- Postgres 16   documents, pages, blocks, tables, cells, chunks (+FTS),
-        |                                        jobs, checkpoints, outbox, claims, citations, usage, audit
-        | enqueue (outbox)          ChromaDB     vectors, one collection per kind and embedding model
-        v                           MinIO        original PDFs, figure crops (immutable, checksummed)
- Redis broker --> Celery workers    Redis cache  answer cache, query-embedding cache, rate-limit counters
-        ^                  |
- Celery beat (reconciler)  +--> Tesseract (OCR), PyMuPDF (extraction), MiniLM (local embeddings, ONNX)
-                           +--> LLM router: chain of Gemini models -> chain of Groq models (per-model cooldowns)
+ Your browser (the web app, port 5173)
+        |
+ API server (port 8000) ------------ PostgreSQL    the main database: documents, pages, tables, cells,
+        |                                          jobs, answers, citations, usage
+        | hands work to                 ChromaDB   the "meaning" search index
+        v                               MinIO      file storage for the original PDFs and images
+ Job queue (Redis) --> Workers          Redis      a fast cache for answers and rate limits
+        ^                |
+ Scheduler (checks       +--> reads PDFs (PyMuPDF), reads scans (Tesseract OCR), search model (MiniLM, local)
+ for stuck work)         +--> AI models: several Gemini models, then several Groq models as backups
 ```
 
-| Concern | Choice | Why |
+### Why these tools
+
+| Part | Tool | Why |
 |---|---|---|
-| Source of truth | PostgreSQL | exact table cells, transactions, FTS, audit |
-| Vector index | ChromaDB (server mode) | simple, persistent, per-model collections |
-| Object storage | MinIO (S3 API) | portable to S3/R2 without code changes |
-| Queue | Celery + Redis (AOF, `noeviction`) | page-level fan-out, retries with countdown |
-| Embeddings | MiniLM-L6-v2 via fastembed/ONNX, 384-d | no API quota, no PyTorch; Gemini/Groq are LLM-only |
-| LLM | Gemini 3 Flash (preview), then Gemini 3.1 / 3.5 flash-lite, 3.6 Flash, then Groq gpt-oss-20b / 120b, Qwen | free-tier quotas are per model, so a chain multiplies capacity; failover is automatic |
-| OCR | Tesseract + Gemini vision transcript | Tesseract keeps word boxes for precise highlights; the vision transcript recovers faint scans and table layouts (cites the whole page) |
+| Main database | PostgreSQL | keeps exact table numbers, supports keyword search, never loses data |
+| Meaning search | ChromaDB | simple and keeps its data between restarts |
+| File storage | MinIO | works like Amazon S3, so it can move to the cloud without code changes |
+| Job queue | Celery + Redis | splits a document into page jobs and retries them when needed |
+| Search model | MiniLM (runs locally) | free, no API limits, no graphics card needed |
+| AI answers | Gemini first, then Groq | each free model has its own limit, so a list of models gives more capacity |
+| Scanned pages | Tesseract + Gemini vision | Tesseract knows where each word is (for highlighting); the AI reads faint scans and tables better |
 
-## 2. Ingestion pipeline (async, resumable)
+## 2. Reading a document
 
-Upload -> validate (signature, size, page limit, encryption) -> SHA-256 -> dedup -> MinIO -> `jobs` + `outbox_events`
-in one transaction -> API publishes `start_job` (the beat reconciler republishes any unpublished outbox row, so a
-broker outage never loses an upload).
+**When you upload:**
 
-Per page the stages are `extract -> figure -> embed`, each a row in `job_checkpoints`
-keyed by `(job, page, stage, pipeline_version)`; a doc-level `reconcile` stage joins tables across page breaks.
+1. The file is checked (is it a real PDF, not too big, not password-protected).
+2. A fingerprint (SHA-256) is taken. If the same file was uploaded before, it is not processed again.
+3. The file is saved, and a job is created. The job and its "to do" message are saved together, so an upload can
+   never be lost, even if the queue is down for a moment.
 
-* **extract** (PyMuPDF): native text blocks; tables from a span/column detector (clustered rows, numeric columns,
-  merged `$`/`)` cells, multi-line headers, title and unit hint such as "In millions"), plus ruled-table detection;
-  figures from images and vector drawings. Scanned pages (little native text) go through Tesseract with per-word
-  confidence, and also get a Gemini vision transcript (tables as Markdown) as a whole-page block, best effort: if the
-  model is unavailable the page keeps its Tesseract text and records a warning. Boxes are PDF points, origin top-left, in the *displayed* orientation (page rotation applied), so they
-  line up with PDF.js.
-* **figure**: description of each figure by the vision LLM, stored as a chunk (capped per page).
-* **embed**: contextual chunks (document + page + table title prepended) embedded locally. Vectors are reused through
-  `embedding_registry` keyed by `(content_hash, model, preprocessing_version)`.
+**Each page then goes through three steps:**
 
-Page text/tables/chunks, the artifact in MinIO and the checkpoint are written so that a stage is either fully
-recorded (one DB transaction after the artifact exists) or not at all; re-running a finished stage is a no-op.
+* **Extract**: pull out the text, find tables (rows, columns, headers, units like "in millions"), and find charts
+  and images. Scanned pages are read with OCR, plus an AI vision reading of the whole page. Every piece remembers its
+  exact position on the page, so it can be highlighted later.
+* **Figure**: the AI writes a short description of each chart or image.
+* **Embed**: the text is turned into numbers for meaning-based search, on your own computer.
 
-### Failure handling
+Tables that continue on the next page are joined together at the end.
 
-| Failure | Behaviour |
+**Every step is saved when it finishes** (a "checkpoint"). If something crashes, the work restarts from the last
+checkpoint, and only the unfinished page and step are redone.
+
+### When things go wrong
+
+| What happens | What DocuMind does |
 |---|---|
-| Worker dies mid-stage | lease (`lease_expires_at`) expires; the reconciler requeues that page; only that stage re-runs |
-| Transient provider error / 429 | `retry_wait` with exponential backoff + jitter, honouring Retry-After; max 6 attempts |
-| Provider asks for a very long wait (daily quota) | page is marked indexed for keyword search with a warning, the document stays queryable, vectors are backfilled automatically when the timer is due |
-| Permanent/exhausted failure | stage `failed`, row in `failed_task_registry`, page flagged; other pages stay queryable; document `ready_with_warnings` with `page_failed` |
-| Broker down at upload | outbox row stays unpublished and is republished by the reconciler |
-| Duplicate upload (any filename) | same `(tenant, hash, pipeline_version)`: attached/reused/resumed, never re-processed |
-| Corrupt / encrypted / oversized PDF | rejected up front with a specific error code |
-| Retry after failure | resets only failed/waiting stages; finished pages are untouched |
+| A worker crashes mid-page | The page's claim on that work runs out, and the scheduler hands it to another worker. Only that step is redone. |
+| An AI service is busy | It waits a bit longer each time and tries again, up to 6 times. |
+| An AI service says "come back tomorrow" | The page is made searchable by keywords now, and the meaning search is added later automatically. |
+| A page keeps failing | That page is marked as failed and listed in the failure log. The rest of the document still works. |
+| The queue is down during upload | The upload waits and is sent automatically when the queue is back. |
+| The same file is uploaded again | It is reused, never processed twice. |
+| A broken or locked PDF | It is rejected right away with a clear reason. |
+| You click Retry | Only the failed pages are redone. Finished pages are left alone. |
 
-Nothing is dropped silently: every degradation ends as a document-level warning (`page_failed`, `scanned_pages`,
-`low_ocr_confidence`, `semantic_index_deferred`, `figures_without_description`, `table_continuation_inferred`).
+**Nothing fails silently.** Every problem ends up as a visible note on the document (for example "2 pages read with
+OCR" or "1 page failed").
 
-## 3. Retrieval (advanced RAG)
+## 3. Finding the right information
 
-1. Resolve scope (selected documents or all queryable ones).
-2. LLM query analysis: standalone rewrite, several sub-queries, question type (lookup / calculation / cross-document /
-   narrative), whether a calculation is needed.
-3. Hybrid search per document: vector search by kind (text, table, figure) + Postgres full-text (OR-tsquery),
-   fused with Reciprocal Rank Fusion; at most N candidates per document so every selected document is represented.
-   If the embedding model is unavailable the search degrades to keyword-only and tells the user.
-4. LLM rerank (0-3 relevance), then neighbour expansion (adjacent blocks, heading above a table).
-5. Evidence is built with stable aliases: `b#` for text blocks and `x#` for individual table cells (row label, column
-   header, unit, scale, raw string, bbox).
+When you ask a question:
 
-Why hybrid: vector search alone misses exact numeric/table lookups; SQL alone misses narrative questions. Table cells
-are stored as typed values (`Decimal`, scale, currency) in Postgres, so calculations never depend on LLM arithmetic.
+1. **Pick the documents**: the ones you ticked, or all of them.
+2. **Understand the question**: the AI rewrites it clearly, splits it into smaller searches, and decides what kind of
+   question it is (a lookup, a calculation, a comparison, or a summary).
+3. **Search two ways and combine them**:
+   * *keyword search* finds exact words and numbers;
+   * *meaning search* finds text that means the same thing in other words.
+   The two result lists are merged. Every selected document gets a fair share of results.
+4. **Rank**: the AI scores which results really help, and nearby text (like a table's title) is added.
+5. **Label the evidence**: each text block and each table cell gets a short label, so the answer can point to it.
 
-## 4. Citation-verified answers
+Why both kinds of search? Meaning search alone misses exact numbers in tables. Keyword search alone misses questions
+worded differently from the document. Together they cover both.
 
-The generator returns JSON claims. Each claim lists the evidence aliases it relies on and, for numbers, an
-**expression over cell aliases** (for example `(x3 - x7) / x7 * 100`) instead of a number it computed itself.
+## 4. Checking every answer
 
-Verification, all before anything is streamed:
+The AI does not write the final answer freely. It returns a list of short statements, and each statement must say
+which evidence labels it uses. For calculations it gives a **formula over table cells** (for example "cell A minus
+cell B"), not a number it worked out itself.
 
-1. every cited alias exists and belongs to the scoped documents;
-2. numbers quoted from a cell must equal the cell's value after scale normalisation;
-3. computed values are evaluated by a safe AST calculator with `Decimal`, scale/unit checks, refusing to mix currency
-   with percentages; the displayed number comes from the calculator, not the model;
-4. an LLM entailment check (batched) confirms each narrative claim is supported by its cited text;
-5. one repair attempt for rejected claims; if nothing verifiable remains the system **refuses** with a reason.
+Before you see anything, each statement is checked:
 
-Only verified claims are sent over SSE (`status`, `claim`, `notice`, `refusal`, `error`, `done`). Citations carry
-document, page, kind (text/table cell/figure), bbox and OCR confidence; claims based on low-confidence OCR are
-flagged with a caution. The UI jumps to the page and highlights the bbox.
+1. Every label it cites must really exist in the chosen documents.
+2. Any number it quotes must match the table cell exactly.
+3. Calculations are done by a safe calculator in code. It also checks units, so it never mixes, say, dollars with
+   percentages. The number you see comes from the calculator, not the AI.
+4. A second AI check confirms that each sentence is really supported by the text it cites.
+5. Statements that fail get one chance to be fixed. If nothing can be verified, DocuMind **refuses** and says why.
 
-Calculated claims carry the calculator's formula (`a - b  [93736 - 88136]`). The UI parses it into the expression and
-the substituted operands, and links each operand to the cited source whose value matches it, so the reader can check
-every input of a computed number. A regenerate request (`fresh: true` on `/api/v1/chat/stream`) skips the answer-cache
-read but still refreshes the cache with the new verified answer.
+Only verified statements are sent to your screen. Each citation knows the document, the page, the kind of evidence
+(text, table cell, or figure) and its exact box on the page, so the app can highlight it. Statements based on blurry
+scans carry a warning.
 
-## 5. Rate limits, cost, monitoring
+**Calculations are shown step by step.** The app shows the formula, each number that went into it, which citation
+each number came from, and the result, so you can check every input yourself.
 
-* Model router: every (provider, model) in the configured chain is tried in order, skipping models in cooldown. Cooldowns
-  live in Redis, so the API and all workers share them, and their length follows what the provider said: 15 s for
-  503/timeouts, the advertised wait for 429, at least 1 h for a daily quota, 24 h for a withdrawn model. A request too
-  large for one model moves to the next without cooling it; Groq's strict-JSON rejections are retried in plain mode.
-  When every model is cooling, callers get a `RateLimited` error carrying the soonest return time.
-* Shared Redis sliding-window RPM/TPM limiter, 60 s client timeouts, per-request usage accounting in
-  `usage_events` (purpose, model, tokens, latency, status) surfaced on the Insights page and `/api/v1/admin/usage`.
-* Insights metrics are computed from recorded rows, never estimated. Question outcomes reconcile: every user message
-  ends as an answered or refused assistant message, or has no stored reply (error or stopped). A failed model call
-  counts as *recovered* when the same trace, chat session or ingestion job made a successful call for the same purpose
-  within 10 minutes (a fallback model or a retry absorbed it), or the session still produced a reply; otherwise it is
-  *unresolved*. Errors are grouped by cause (rate limit, provider overloaded, model withdrawn, invalid output,
-  network, timeout, request too large). Pipeline checkpoints are reported per document scope, so leftovers of deleted
-  documents are not mixed with the state of current ones.
-* Embeddings are local, so ingestion cost is LLM calls for figures only; query cost is ~4 LLM calls
-  (analyse, rerank, generate, verify), with an answer cache.
-* Prometheus metrics at `/metrics`; `/health/live` and `/health/ready` (postgres, redis, object store, chroma, key).
-* Logging: JSON to stdout plus rotating files in `logs/` (`<service>.jsonl`, `<service>.log`), each line with UTC and
-  local millisecond timestamps, service, logger, and bound `job_id/page/stage/request_id`. Request, stage, job and
-  question lifecycle events carry durations.
+**Regenerate** asks the question again for a brand-new answer instead of reusing a saved one.
 
-## 6. Security and tenancy
+## 5. Staying fast and reliable
 
-Single default tenant/user seeded at start; every query is tenant-scoped, so multi-tenancy is a configuration change.
-Optional `X-API-Key` auth. Secrets live only in `.env` (git-ignored). Uploads are validated and never executed.
+**Switching AI models automatically.** DocuMind has a list of AI models. It tries them in order and skips any model
+that is "resting":
 
-## 7. Scaling path
+| Problem | How long the model rests |
+|---|---|
+| Overloaded or too slow | 15 seconds |
+| Too many requests | as long as the service asks |
+| Daily free limit used up | at least 1 hour |
+| Model no longer available | 24 hours |
 
-Stateless API and workers scale horizontally (`WORKER_CONCURRENCY`, more worker replicas). MinIO -> S3, Postgres ->
-managed, Chroma -> hosted vector DB are connection-string changes. The page-level queue gives natural parallelism.
+All parts of the system share this information, so no one keeps calling a resting model. While you wait for an
+answer, a model gets 25 seconds before DocuMind moves on to the next one. If every model is resting, you are told
+when to try again.
 
-## 8. Trade-offs
+**Saving cost.** The search model runs on your computer, so reading documents costs AI calls only for describing
+charts and scanned pages. A question costs about 4 AI calls (understand, rank, write, check). Answers to repeated
+questions are saved and reused.
 
-* MiniLM is weaker than large hosted embedding models on dense financial tables; the full-text leg and reranker
-  compensate, and the registry makes a model switch a one-call reindex (`POST /api/v1/admin/reindex`).
-* Verified-only streaming adds latency (answers appear after verification) in exchange for never showing an
-  unsupported claim.
-* LLM rerank and verification cost extra calls; the cache and the per-document balancing bound that cost.
-* Table detection is heuristic (no ML model): very irregular layouts can be mis-segmented; such tables carry warnings.
+**Watching the system.**
 
-## 9. Known limitations
+* Every AI call is recorded: what it was for, which model, tokens, time, and whether it worked.
+* The **Insights** page is built only from these real records. Question results always add up (answered + refused +
+  no reply = all questions).
+* A failed AI call counts as **recovered** if a backup model or a retry finished the same job within 10 minutes.
+  Otherwise it counts as **unresolved**. Failures are grouped by cause (rate limit, overloaded, model withdrawn, bad
+  output, network, timeout, request too large).
+* Leftovers from deleted documents are shown separately, so they do not look like current problems.
+* Health checks: `/health/live` and `/health/ready`. Metrics: `/metrics`.
+* Logs: every service writes timestamped logs to `logs/`, including how long each step took.
 
-* Free-tier LLM quotas bound throughput; the system degrades (fallback model, keyword search) instead of failing.
-* The frontend has no automated browser test suite; citation highlighting was verified manually in a headless browser.
+## 6. Security
+
+* Every database query is limited to the current user's organisation, so supporting many organisations is a settings
+  change.
+* An optional API key can be required for every request.
+* Secret keys live only in `.env`, which is never committed to git.
+* Uploaded files are checked and never run as programs.
+
+## 7. Growing bigger
+
+* More users or documents: run more API servers and more workers. They share nothing in memory.
+* Moving to the cloud: MinIO becomes Amazon S3, PostgreSQL becomes a managed database, and ChromaDB becomes a hosted
+  vector database. These are connection-setting changes, not code changes.
+* Because work is split per page, a big document is processed by many workers at the same time.
+
+## 8. Choices and their costs
+
+* **A small local search model.** MiniLM is free and fast, but less precise than big cloud models on dense financial
+  tables. Keyword search and AI ranking make up for it, and the model can be swapped with one command.
+* **Answers appear only after checking.** This makes answers a little slower, but you never see an unchecked
+  statement.
+* **Extra AI calls for ranking and checking.** They cost more calls; saved answers and fair per-document limits keep
+  this under control.
+* **Table detection uses rules, not a trained model.** Very unusual table layouts can be split wrongly; such tables
+  are marked with a note.
+
+## 9. Known limits
+
+* Free AI plans limit how many questions can be answered per minute and per day. When limits are hit, DocuMind uses
+  backup models or keyword search instead of failing.
+* The web app has no automatic browser test suite yet. Citation highlighting was checked by hand with a headless
+  browser.
