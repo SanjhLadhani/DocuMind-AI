@@ -24,6 +24,8 @@ from app.providers.ratelimit import CircuitBreaker, SlidingWindowLimiter
 
 logger = logging.getLogger(__name__)
 
+THINKING_HEADROOM = 4096  # output tokens reserved for a Gemini model's hidden thinking, on top of the answer itself
+
 usage_ctx: ContextVar[dict] = ContextVar("usage_ctx", default={})
 
 
@@ -192,8 +194,12 @@ class Gateway:
             tried += 1
             try:
                 if provider == "gemini":
-                    return self._gemini_generate(model, system, prompt, purpose, json_mode, max_tokens, temperature, parts)
-                return self._groq_generate(system, prompt, purpose, json_mode, max_tokens, temperature, model=model)
+                    text = self._gemini_generate(model, system, prompt, purpose, json_mode, max_tokens, temperature, parts)
+                else:
+                    text = self._groq_generate(system, prompt, purpose, json_mode, max_tokens, temperature, model=model)
+                if json_mode:
+                    parse_json_loose(text)  # cut-off or malformed JSON is this model's failure: let the next one try
+                return text
             except PermanentError as e:
                 if e.code == "too_large":  # this request exceeds this model's per-request budget: the next model may take it
                     last = TransientError(str(e), code="too_large")
@@ -203,7 +209,12 @@ class Gateway:
                     last = e
                     continue
                 raise
-            except TransientError as e:  # 429 / 503 / timeout on one model says nothing about another model's capacity
+            except TransientError as e:
+                if e.code == "bad_json":  # the model is up, it just answered badly: no cooldown
+                    logger.warning("llm returned invalid JSON: %s/%s (%s), trying the next model", provider, model, purpose)
+                    last = e
+                    continue
+                # 429 / 503 / timeout on one model says nothing about another model's capacity
                 self._cool(provider, model, *self._cooldown_for(e))
                 last = e
                 continue
@@ -223,13 +234,17 @@ class Gateway:
 
         est = _est_tokens(system + prompt) + max_tokens // 2
         self.gem_limiter.acquire(est)
-        cfg: dict[str, Any] = dict(system_instruction=system or None, temperature=temperature, max_output_tokens=max_tokens)
+        cfg: dict[str, Any] = dict(system_instruction=system or None, temperature=temperature,
+                                   # Gemini counts hidden thinking against this limit, which cut JSON answers off half-way
+                                   max_output_tokens=max_tokens + THINKING_HEADROOM)
         if json_mode:
             cfg["response_mime_type"] = "application/json"
         if purpose in self.QUERY_PURPOSES:
             cfg["http_options"] = types.HttpOptions(api_version="v1beta", timeout=int(self._timeout_s(purpose) * 1000))
         if self.s.gemini_thinking_budget is not None:
             cfg["thinking_config"] = types.ThinkingConfig(thinking_budget=self.s.gemini_thinking_budget)
+        elif purpose in self.QUERY_PURPOSES and model.startswith("gemini-3"):  # older models reject thinking_level
+            cfg["thinking_config"] = types.ThinkingConfig(thinking_level="low")
         contents = parts if parts is not None else prompt
         t0 = time.time()
         try:

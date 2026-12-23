@@ -135,3 +135,31 @@ def test_daily_quota_cools_for_at_least_an_hour(monkeypatch):
 def test_vision_calls_never_route_to_groq(monkeypatch):
     gw, _ = _router(monkeypatch, {})
     assert all(p == "gemini" for p, _ in gw.candidates(vision=True))
+
+
+def test_invalid_json_tries_the_next_model_without_cooling(monkeypatch):
+    gw, calls = _router(monkeypatch, {("gemini", "g1"): '{"claims": [{"text": "cut o', ("gemini", "g2"): '{"claims": []}'})
+    assert gw.generate_json("s", "p", "generate") == {"claims": []}
+    assert calls == [("gemini", "g1"), ("gemini", "g2")]
+    assert gw.cooldown_left("gemini", "g1") == 0
+
+
+def test_thinking_does_not_eat_the_answer_budget(monkeypatch):
+    seen = {}
+
+    def generate_content(model, contents, config):
+        seen["config"] = config
+        return SimpleNamespace(text="{}", usage_metadata=None)
+
+    gw = gemini.Gateway.__new__(gemini.Gateway)
+    gw.s = SimpleNamespace(gemini_thinking_budget=None, llm_query_timeout_s=25, llm_timeout_s=60)
+    gw._client = SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
+    gw._lock = gemini.threading.Lock()
+    gw.gem_limiter = SimpleNamespace(acquire=lambda n: None)
+    gw.gem_breaker = SimpleNamespace(success=lambda: None)
+    monkeypatch.setattr(gw, "_record", lambda *a, **k: None)
+    gw._gemini_generate("gemini-3-flash-preview", "s", "p", "rerank", True, 1500, 0.0, None)
+    assert seen["config"].max_output_tokens == 1500 + gemini.THINKING_HEADROOM
+    assert seen["config"].thinking_config.thinking_level.value.lower() == "low"
+    gw._gemini_generate("gemini-2.5-flash", "s", "p", "rerank", True, 1500, 0.0, None)
+    assert seen["config"].thinking_config is None
