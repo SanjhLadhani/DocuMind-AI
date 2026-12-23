@@ -1,0 +1,57 @@
+# Environment / secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+secrets/
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.sqlite3
+
+# Node / frontend
+node_modules/
+frontend/dist/
+frontend/build/
+.vite/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Data / artifacts (large, regenerable, or sensitive)
+datasets/samples/*
+datasets/ground_truth/*
+!datasets/ground_truth/*.json
+evaluation/reports/*
+*.pdf
+*.docx
+media/
+minio-data/
+chroma-data/
+postgres-data/
+redis-data/
+
+# Logs / monitoring runtime data
+*.log
+logs/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/settings.json
+.idea/
+
+# Docker
+docker-compose.override.yml

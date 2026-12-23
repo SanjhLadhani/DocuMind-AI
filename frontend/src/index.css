@@ -1,0 +1,142 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ---------- theme tokens ("R G B") ---------- */
+@layer base {
+  :root {
+    --canvas: 248 248 253;
+    --surface: 255 255 255;
+    --raised: 242 242 249;
+    --line: 228 228 239;
+    --ink: 30 28 53;
+    --muted: 89 88 113;
+    --faint: 110 108 133;
+    --accent: 105 66 222;
+    --accent-ink: 88 50 193;
+    --accent-soft: 239 234 255;
+    --mark: 250 204 21;         /* highlighter */
+    --mark-soft: 254 246 205;
+    --mark-ink: 113 63 18;
+    --ok: 21 128 61;
+    --ok-soft: 220 252 231;
+    --warn: 180 83 9;
+    --warn-soft: 254 243 199;
+    --bad: 185 28 28;
+    --bad-soft: 254 226 226;
+    color-scheme: light;
+  }
+  .dark {
+    --canvas: 14 14 17;
+    --surface: 22 22 27;
+    --raised: 30 30 37;
+    --line: 44 44 54;
+    --ink: 236 235 240;
+    --muted: 160 157 171;
+    --faint: 153 150 174;
+    --accent: 139 135 255;
+    --accent-ink: 177 174 255;
+    --accent-soft: 36 34 74;
+    --mark: 250 204 21;
+    --mark-soft: 58 50 22;
+    --mark-ink: 253 230 138;
+    --ok: 74 222 128;
+    --ok-soft: 18 48 31;
+    --warn: 251 191 36;
+    --warn-soft: 51 39 15;
+    --bad: 248 113 113;
+    --bad-soft: 58 23 23;
+    color-scheme: dark;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  body {
+    @apply bg-canvas font-sans text-ink antialiased;
+    font-feature-settings: 'cv11', 'ss01';
+  }
+  :focus-visible {
+    outline: 2px solid rgb(var(--accent));
+    outline-offset: 2px;
+    border-radius: 6px;
+  }
+  ::selection {
+    background: rgb(var(--mark) / 0.45);
+  }
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgb(var(--line)) transparent;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+}
+
+/* ---------- components ---------- */
+@layer components {
+  .btn {
+    @apply inline-flex select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border px-3 py-1.5 text-sm font-medium
+      transition-all duration-150 active:scale-[.98] disabled:pointer-events-none disabled:opacity-45;
+  }
+  .btn-primary {
+    @apply btn border-transparent bg-accent text-white shadow-sm hover:brightness-110 dark:text-[#0e0e11];
+  }
+  .btn-secondary {
+    @apply btn border-line bg-surface text-ink hover:border-faint/60 hover:bg-raised;
+  }
+  .btn-ghost {
+    @apply btn border-transparent bg-transparent text-muted hover:bg-raised hover:text-ink;
+  }
+  .btn-danger {
+    @apply btn border-transparent bg-bad text-white hover:brightness-110 dark:text-[#0e0e11];
+  }
+  .btn-icon {
+    @apply btn-ghost h-8 w-8 p-0;
+  }
+  .card {
+    @apply rounded-xl border border-line bg-surface shadow-soft;
+  }
+  .chip {
+    @apply inline-flex items-center gap-1 whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-semibold tracking-wide;
+  }
+  .input {
+    @apply w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm text-ink placeholder:text-faint
+      transition focus:border-accent focus:shadow-ring focus:outline-none;
+  }
+  .label {
+    @apply text-[11px] font-semibold uppercase tracking-[.08em] text-faint;
+  }
+  .kbd {
+    @apply inline-flex h-5 min-w-[20px] items-center justify-center rounded border border-line bg-raised px-1 font-mono text-[10px] text-muted;
+  }
+  .menu-item {
+    @apply flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm text-ink transition hover:bg-raised disabled:pointer-events-none disabled:opacity-45;
+  }
+  .select {
+    @apply rounded-lg border border-line bg-surface py-1.5 pl-2.5 pr-8 text-sm text-ink transition focus:border-accent focus:shadow-ring focus:outline-none;
+  }
+  .th {
+    @apply px-4 py-2.5 text-left text-[11px] font-semibold uppercase tracking-[.08em] text-faint;
+  }
+  .td {
+    @apply px-4 py-3 text-sm text-ink;
+  }
+  .skeleton {
+    @apply animate-shimmer rounded-md;
+    background-image: linear-gradient(90deg, rgb(var(--raised)) 0%, rgb(var(--line) / 0.7) 50%, rgb(var(--raised)) 100%);
+    background-size: 200% 100%;
+  }
+  .stripes {
+    background-image: repeating-linear-gradient(-45deg, rgb(255 255 255 / 0.22) 0 6px, transparent 6px 12px);
+    background-size: 24px 24px;
+  }
+}

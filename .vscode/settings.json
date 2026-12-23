@@ -1,0 +1,16 @@
+{
+  // Python: the project venv (python -m venv .venv && .venv\Scripts\pip install -r backend/requirements.txt)
+  "python.defaultInterpreterPath": "${workspaceFolder}/.venv/Scripts/python.exe",
+  // backend code imports itself as `app.*` and tests run from backend/ (as inside the containers)
+  "python.analysis.extraPaths": ["${workspaceFolder}/backend", "${workspaceFolder}/evaluation"],
+  "python.testing.pytestEnabled": true,
+  "python.testing.cwd": "${workspaceFolder}/backend",
+  "python.testing.pytestArgs": ["tests/unit", "-p", "no:cacheprovider"],
+
+  // Tailwind directives (@tailwind, @apply, @layer) are valid; the built-in CSS linter does not know them
+  "css.lint.unknownAtRules": "ignore",
+  "scss.lint.unknownAtRules": "ignore",
+
+  "files.exclude": { "**/__pycache__": true, "**/.pytest_cache": true },
+  "search.exclude": { "**/node_modules": true, "**/dist": true, ".venv": true, "logs": true }
+}

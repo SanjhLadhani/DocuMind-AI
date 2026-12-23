@@ -1,0 +1,9 @@
+# Python dependencies for running the backend, tests and evaluation OUTSIDE Docker (local virtual environment).
+# Docker users do not need this file: the backend image installs backend/requirements.txt itself.
+#
+#   python -m venv .venv
+#   .venv\Scripts\activate        (Windows)   |   source .venv/bin/activate   (macOS / Linux)
+#   pip install -r requirements.txt
+#
+# Tesseract OCR is a separate system install (see README.md, "Local Python environment").
+-r backend/requirements.txt

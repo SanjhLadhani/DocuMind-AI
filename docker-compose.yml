@@ -1,0 +1,108 @@
+x-backend-env: &backend-env
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: "5432"
+  MINIO_ENDPOINT: minio:9000
+  CHROMA_HOST: chromadb
+  CHROMA_PORT: "8000"
+  REDIS_CACHE_URL: redis://redis-cache:6379/0
+  REDIS_BROKER_URL: redis://redis-broker:6379/0
+  PYTHONUNBUFFERED: "1"
+  FASTEMBED_CACHE_PATH: /models   # MiniLM embedding model is downloaded once into this volume
+  ANONYMIZED_TELEMETRY: "False"   # ChromaDB client usage stats: off (its broken posthog call logs a spurious ERROR)
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    env_file: .env
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-documind}
+      POSTGRES_USER: ${POSTGRES_USER:-documind}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    ports: ["5432:5432"]
+    volumes: ["postgres-data:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U documind -d documind"]
+      interval: 5s
+      retries: 20
+
+  redis-cache:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+
+  redis-broker:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    ports: ["6380:6379"]
+    volumes: ["redis-broker-data:/data"]
+
+  minio:
+    build: ./infrastructure/minio
+    image: documind-minio:local
+    command: server /data --console-address ":9001"
+    env_file: .env
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY}
+    ports: ["9000:9000", "9001:9001"]
+    volumes: ["minio-data:/data"]
+
+  chromadb:
+    image: chromadb/chroma:latest
+    ports: ["8001:8000"]
+    volumes: ["chroma-data:/data"]
+    environment:
+      IS_PERSISTENT: "TRUE"
+      PERSIST_DIRECTORY: /data
+
+  api:
+    build: ./backend
+    image: documind-backend:local
+    env_file: .env
+    environment: *backend-env
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis-cache: {condition: service_started}
+      redis-broker: {condition: service_started}
+      minio: {condition: service_started}
+      chromadb: {condition: service_started}
+    ports: ["8000:8000"]
+    volumes: ["./migrations:/migrations:ro", "model-cache:/models", "./logs:/app/logs"]
+
+  worker:
+    image: documind-backend:local
+    command: ["sh", "-c", "python -m app.database.migrate && celery -A app.workers.celery_app worker -l INFO -Q ingest --concurrency=${WORKER_CONCURRENCY:-3}"]
+    env_file: .env
+    environment: *backend-env
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis-broker: {condition: service_started}
+      minio: {condition: service_started}
+      chromadb: {condition: service_started}
+    volumes: ["./migrations:/migrations:ro", "model-cache:/models", "./logs:/app/logs"]
+
+  scheduler:
+    image: documind-backend:local
+    command: ["sh", "-c", "python -m app.database.migrate && celery -A app.workers.celery_app beat -l INFO --schedule /tmp/celerybeat-schedule"]
+    env_file: .env
+    environment: *backend-env
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis-broker: {condition: service_started}
+    volumes: ["./migrations:/migrations:ro", "./logs:/app/logs"]
+
+  frontend:
+    build:
+      context: ./frontend
+    image: documind-frontend:local
+    environment:
+      API_URL: ${PUBLIC_API_URL:-http://localhost:8000}
+    ports: ["5173:80"]
+    depends_on: [api]
+    profiles: ["ui"]
+
+volumes:
+  postgres-data:
+  redis-broker-data:
+  minio-data:
+  chroma-data:
+  model-cache:
